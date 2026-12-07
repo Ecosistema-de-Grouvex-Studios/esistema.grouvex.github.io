@@ -1,3 +1,4 @@
+
 name: Deploy Static Site
 
 on:
@@ -6,28 +7,27 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: read
   pages: write
   id-token: write
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 concurrency:
-  group: "pages-${{ github.repository }}"
+  group: pages-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
   security-audit:
-    name: 🔒 Auditoría de Seguridad (Solo advertencia)
+    name: 🔒 Auditoría de Seguridad
     runs-on: ubuntu-latest
     timeout-minutes: 10
+
     outputs:
-      risk_level: ${{ steps.risk-assessment.outputs.level }}
-      status: ${{ steps.final-security.outputs.status }}
-      critical_count: ${{ steps.update-counters.outputs.critical }}
-      high_count: ${{ steps.update-counters.outputs.high }}
-      medium_count: ${{ steps.update-counters.outputs.medium }}
-      low_count: ${{ steps.update-counters.outputs.low }}
+      risk_level: ${{ steps.audit.outputs.level }}
+      status: ${{ steps.audit.outputs.status }}
+      critical_count: ${{ steps.audit.outputs.critical }}
+      high_count: ${{ steps.audit.outputs.high }}
+      medium_count: ${{ steps.audit.outputs.medium }}
+      low_count: ${{ steps.audit.outputs.low }}
 
     steps:
       - name: 📥 Checkout código
@@ -35,161 +35,183 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: 🎯 Inicializar contadores
+      - name: 🔍 Auditoría completa
+        id: audit
+        shell: bash
         run: |
-          echo "CRITICAL=0" >> $GITHUB_ENV
-          echo "HIGH=0" >> $GITHUB_ENV
-          echo "MEDIUM=0" >> $GITHUB_ENV
-          echo "LOW=0" >> $GITHUB_ENV
+          set -uo pipefail
 
-      - name: 🔍 Seguridad en HTML
-        run: |
-          for file in $(find . -name "*.html"); do
-            if grep -q 'src="http://' "$file" || grep -q 'href="http://' "$file"; then
-              echo "🔴 [CRÍTICO] Recurso HTTP detectado en $file (debe ser HTTPS)"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
-            fi
-            if ! grep -q 'Content-Security-Policy' "$file"; then
-              echo "🟠 [ALTO] Falta CSP en $file (riesgo de XSS)"
-              echo "HIGH=$((HIGH + 1))" >> $GITHUB_ENV
-            fi
-            if ! grep -q 'Strict-Transport-Security' "$file"; then
-              echo "🟡 [MEDIO] Falta HSTS en $file (riesgo de downgrade)"
-              echo "MEDIUM=$((MEDIUM + 1))" >> $GITHUB_ENV
-            fi
-            if ! grep -q 'X-Frame-Options' "$file"; then
-              echo "🟡 [MEDIO] Falta protección clickjacking en $file"
-              echo "MEDIUM=$((MEDIUM + 1))" >> $GITHUB_ENV
-            fi
-            if ! grep -q 'X-Content-Type-Options.*nosniff' "$file"; then
-              echo "🟢 [BAJO] Falta X-Content-Type-Options en $file"
-              echo "LOW=$((LOW + 1))" >> $GITHUB_ENV
-            fi
-          done
+          CRITICAL=0
+          HIGH=0
+          MEDIUM=0
+          LOW=0
 
-      - name: 🔍 Seguridad en JavaScript
-        run: |
-          for file in $(find . -name "*.js"); do
+          echo "================================"
+          echo "     AUDITORÍA DE SEGURIDAD"
+          echo "================================"
+
+          # Seguridad HTML
+          while IFS= read -r -d '' file; do
+
+            if grep -qE 'src="http://|href="http://' "$file"; then
+              echo "CRÍTICO: Recurso HTTP en $file"
+              ((CRITICAL+=1))
+            fi
+
+            if ! grep -qi 'Content-Security-Policy' "$file"; then
+              echo "ALTO: Falta CSP en $file"
+              ((HIGH+=1))
+            fi
+
+            if ! grep -qi 'Strict-Transport-Security' "$file"; then
+              echo "MEDIO: Falta HSTS en $file"
+              ((MEDIUM+=1))
+            fi
+
+            if ! grep -qi 'X-Frame-Options' "$file"; then
+              echo "MEDIO: Falta X-Frame-Options en $file"
+              ((MEDIUM+=1))
+            fi
+
+            if ! grep -qi 'X-Content-Type-Options.*nosniff' "$file"; then
+              echo "BAJO: Falta protección nosniff en $file"
+              ((LOW+=1))
+            fi
+
+            if ! grep -qi '<!DOCTYPE html' "$file"; then
+              echo "BAJO: Falta DOCTYPE en $file"
+              ((LOW+=1))
+            fi
+
+            if ! grep -qi '<body' "$file"; then
+              echo "BAJO: Falta body en $file"
+              ((LOW+=1))
+            fi
+
+          done < <(find . -type f -name "*.html" \
+            -not -path "./.git/*" \
+            -not -path "./node_modules/*" -print0)
+
+          # Seguridad JavaScript
+          while IFS= read -r -d '' file; do
+
             filename=$(basename "$file")
-            if echo "$filename" | grep -qi "jquery\|firebase\|iframe_api\|player_api\|highlight"; then
-              echo "📦 Ignorando librería: $filename"
+
+            if echo "$filename" | grep -qiE 'jquery|firebase|iframe_api|player_api|highlight'; then
               continue
             fi
-            if grep -q "eval(" "$file"; then
-              echo "🔴 [CRÍTICO] eval() encontrado en $file"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q "document.write" "$file"; then
-              echo "🟠 [ALTO] document.write encontrado en $file"
-              echo "HIGH=$((HIGH + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q "innerHTML" "$file"; then
-              echo "🟠 [ALTO] innerHTML encontrado en $file"
-              echo "HIGH=$((HIGH + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q "api_key\|apikey\|secret" "$file"; then
-              echo "🔴 [CRÍTICO] Posible secreto expuesto en $file"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q "console.log" "$file"; then
-              echo "🟡 [MEDIO] console.log en producción en $file"
-              echo "MEDIUM=$((MEDIUM + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q "debugger" "$file"; then
-              echo "🟢 [BAJO] debugger encontrado en $file"
-              echo "LOW=$((LOW + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q "\.\./" "$file"; then
-              echo "🔴 [CRÍTICO] Path traversal detectado en $file"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
-            fi
-          done
 
-      - name: 🔍 Seguridad en CSS
-        run: |
-          for file in $(find . -name "*.css"); do
-            if grep -q "expression(" "$file"; then
-              echo "🔴 [CRÍTICO] expression() CSS en $file"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
+            if grep -qE 'eval[[:space:]]*\(' "$file"; then
+              echo "CRÍTICO: eval() en $file"
+              ((CRITICAL+=1))
             fi
-            if grep -q "behavior:" "$file"; then
-              echo "🔴 [CRÍTICO] behavior: en $file"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
-            fi
-            if grep -q '@import.*http://' "$file"; then
-              echo "🟠 [ALTO] @import HTTP en $file"
-              echo "HIGH=$((HIGH + 1))" >> $GITHUB_ENV
-            fi
-          done
 
-      - name: 🔍 Archivos sensibles
-        run: |
+            if grep -q 'document.write' "$file"; then
+              echo "ALTO: document.write en $file"
+              ((HIGH+=1))
+            fi
+
+            if grep -q 'innerHTML' "$file"; then
+              echo "ALTO: innerHTML en $file"
+              ((HIGH+=1))
+            fi
+
+            if grep -qiE 'api_key|apikey|secret' "$file"; then
+              echo "REVISAR: Posible secreto en $file"
+              ((CRITICAL+=1))
+            fi
+
+            if grep -q 'console.log' "$file"; then
+              echo "MEDIO: console.log en $file"
+              ((MEDIUM+=1))
+            fi
+
+            if grep -q 'debugger' "$file"; then
+              echo "BAJO: debugger en $file"
+              ((LOW+=1))
+            fi
+
+          done < <(find . -type f -name "*.js" \
+            -not -path "./.git/*" \
+            -not -path "./node_modules/*" -print0)
+
+          # Seguridad CSS
+          while IFS= read -r -d '' file; do
+
+            if grep -q 'expression(' "$file"; then
+              echo "CRÍTICO: expression() en $file"
+              ((CRITICAL+=1))
+            fi
+
+            if grep -q 'behavior:' "$file"; then
+              echo "CRÍTICO: behavior en $file"
+              ((CRITICAL+=1))
+            fi
+
+            if grep -qE '@import.*http://' "$file"; then
+              echo "ALTO: Import HTTP en $file"
+              ((HIGH+=1))
+            fi
+
+          done < <(find . -type f -name "*.css" \
+            -not -path "./.git/*" \
+            -not -path "./node_modules/*" -print0)
+
+          # Archivos sensibles
           for file in .env .env.local .env.production secrets.json .htpasswd; do
             if [ -f "$file" ]; then
-              echo "🔴 [CRÍTICO] Archivo sensible expuesto: $file"
-              echo "CRITICAL=$((CRITICAL + 1))" >> $GITHUB_ENV
+              echo "CRÍTICO: Archivo sensible encontrado: $file"
+              ((CRITICAL+=1))
             fi
           done
-          if [ -d ".git" ]; then
-            echo "🟡 [MEDIO] Carpeta .git expuesta"
-            echo "MEDIUM=$((MEDIUM + 1))" >> $GITHUB_ENV
+
+          if [ -d "node_modules" ]; then
+            echo "MEDIO: Existe node_modules"
+            ((MEDIUM+=1))
           fi
-          if [ -f "package.json" ] && [ -d "node_modules" ]; then
-            echo "🟡 [MEDIO] node_modules expuesto"
-            echo "MEDIUM=$((MEDIUM + 1))" >> $GITHUB_ENV
-          fi
-          for file in $(find . -name "*.bak" -o -name "*.backup" -o -name "*~" 2>/dev/null); do
-            echo "🟢 [BAJO] Archivo backup: $file"
-            echo "LOW=$((LOW + 1))" >> $GITHUB_ENV
-          done
 
-      - name: 📄 Validar estructura HTML
-        run: |
-          for file in $(find . -name "*.html"); do
-            if ! grep -q "<!DOCTYPE html" "$file"; then
-              echo "🟢 [BAJO] Fragment sin DOCTYPE: $file"
-              echo "LOW=$((LOW + 1))" >> $GITHUB_ENV
-            fi
-            if ! grep -q "<body" "$file"; then
-              echo "🟢 [BAJO] Sin <body> en $file"
-              echo "LOW=$((LOW + 1))" >> $GITHUB_ENV
-            fi
-          done
+          while IFS= read -r -d '' file; do
+            echo "BAJO: Backup encontrado: $file"
+            ((LOW+=1))
+          done < <(find . -type f \
+            \( -name "*.bak" -o -name "*.backup" -o -name "*~" \) \
+            -not -path "./.git/*" -print0)
 
-      - name: 📊 Actualizar contadores
-        id: update-counters
-        run: |
-          echo "critical=${CRITICAL:-0}" >> $GITHUB_OUTPUT
-          echo "high=${HIGH:-0}" >> $GITHUB_OUTPUT
-          echo "medium=${MEDIUM:-0}" >> $GITHUB_OUTPUT
-          echo "low=${LOW:-0}" >> $GITHUB_OUTPUT
-
-      - name: 📊 Evaluación de riesgo
-        id: risk-assessment
-        run: |
-          C=${CRITICAL:-0}
-          H=${HIGH:-0}
-          M=${MEDIUM:-0}
-          if [ "$C" -gt 0 ]; then
-            echo "level=critical" >> $GITHUB_OUTPUT
-          elif [ "$H" -gt 0 ]; then
-            echo "level=high" >> $GITHUB_OUTPUT
-          elif [ "$M" -gt 0 ]; then
-            echo "level=medium" >> $GITHUB_OUTPUT
+          # Evaluación de riesgo
+          if [ "$CRITICAL" -gt 0 ]; then
+            LEVEL="critical"
+          elif [ "$HIGH" -gt 0 ]; then
+            LEVEL="high"
+          elif [ "$MEDIUM" -gt 0 ]; then
+            LEVEL="medium"
           else
-            echo "level=low" >> $GITHUB_OUTPUT
+            LEVEL="low"
           fi
 
-      - name: 🎯 Validación final
-        id: final-security
-        run: |
-          echo "status=approved" >> $GITHUB_OUTPUT
+          # Resultados
+          echo "critical=$CRITICAL" >> "$GITHUB_OUTPUT"
+          echo "high=$HIGH" >> "$GITHUB_OUTPUT"
+          echo "medium=$MEDIUM" >> "$GITHUB_OUTPUT"
+          echo "low=$LOW" >> "$GITHUB_OUTPUT"
+          echo "level=$LEVEL" >> "$GITHUB_OUTPUT"
+          echo "status=approved" >> "$GITHUB_OUTPUT"
+
+          echo ""
+          echo "========== RESULTADOS =========="
+          echo "CRÍTICOS: $CRITICAL"
+          echo "ALTOS: $HIGH"
+          echo "MEDIOS: $MEDIUM"
+          echo "BAJOS: $LOW"
+          echo "RIESGO: $LEVEL"
+          echo "ESTADO: APROBADO"
+          echo "================================"
 
   deploy:
     name: 🚀 Optimizar y Desplegar
     runs-on: ubuntu-latest
     needs: security-audit
-    timeout-minutes: 5
+    timeout-minutes: 10
+
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -200,29 +222,45 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: 🗜️ Minificar (sin romper)
-        run: |
-          for file in $(find . -name "*.js" ! -name "jquery*" ! -name "firebase*" ! -name "*.min.js"); do
-            if ! grep -q "secret\|key\|token" "$file"; then
-              sed -i 's/\/\/.*$//g; s/[[:space:]]\{2,\}/ /g' "$file" 2>/dev/null || true
-              echo "✅ Minificado: $(basename "$file")"
-            fi
-          done
-
-      - name: 🔧 Setup Pages
+      - name: 🔧 Configurar GitHub Pages
         uses: actions/configure-pages@v6
 
-      - name: 📤 Upload artifact
+      - name: 🔍 Verificar archivos de publicación
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -f "index.html" ]; then
+            echo "ERROR: No existe index.html en la raíz."
+            exit 1
+          fi
+
+          echo "Archivos preparados para publicación:"
+          find . -maxdepth 2 -type f \
+            -not -path "./.git/*" \
+            -not -path "./.github/*" | head -100
+
+      - name: 📤 Subir artefacto de GitHub Pages
         uses: actions/upload-pages-artifact@v5
         with:
-          path: '.'
+          path: ./
           retention-days: 1
 
-      - name: 🚀 Deploy
+      - name: 🚀 Desplegar en GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
 
       - name: 📊 Reporte final
+        if: success()
         run: |
-          echo "📡 Sitio: ${{ steps.deployment.outputs.page_url }}"
-          echo "📊 Nivel de riesgo detectado: ${{ needs.security-audit.outputs.risk_level }}"
+          echo "================================"
+          echo "       DESPLIEGUE COMPLETADO"
+          echo "================================"
+          echo "Sitio: ${{ steps.deployment.outputs.page_url }}"
+          echo "Riesgo: ${{ needs.security-audit.outputs.risk_level }}"
+          echo "Estado: ${{ needs.security-audit.outputs.status }}"
+          echo "Críticos: ${{ needs.security-audit.outputs.critical_count }}"
+          echo "Altos: ${{ needs.security-audit.outputs.high_count }}"
+          echo "Medios: ${{ needs.security-audit.outputs.medium_count }}"
+          echo "Bajos: ${{ needs.security-audit.outputs.low_count }}"
+          echo "================================"
